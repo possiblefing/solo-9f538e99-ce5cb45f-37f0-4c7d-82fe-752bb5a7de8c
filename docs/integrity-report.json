@@ -1,0 +1,148 @@
+{
+  "base_url": "http://127.0.0.1:8054",
+  "total": 28,
+  "passed": 28,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "E job published with all frames verified",
+      "passed": true,
+      "detail": "status=published"
+    },
+    {
+      "name": "E current download 200",
+      "passed": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "E every packaged PNG sha256 == current-round passing report digest",
+      "passed": true,
+      "detail": "f1:png=9bf806b6 report=9bf806b6 bytes_eq=True; f2:png=8bbcdaf6 report=8bbcdaf6 bytes_eq=True; f3:png=4822a619 report=4822a619 bytes_eq=True"
+    },
+    {
+      "name": "E frame 1 attempt anchors report+png digest",
+      "passed": true,
+      "detail": "report_sha=e5762cbc3a15d109166dfb2b6d61d987cdae9bbb5feee5887f85c46fc35b2f2d"
+    },
+    {
+      "name": "E frame 2 attempt anchors report+png digest",
+      "passed": true,
+      "detail": "report_sha=b2033ebf038600bd606d0ab068937f4f60dfbd6bfc6274b07fb1d419ded5898b"
+    },
+    {
+      "name": "E frame 3 attempt anchors report+png digest",
+      "passed": true,
+      "detail": "report_sha=a5f2dd1cd301796588c05a7504ddf5bab806c8eec9a76a8b7d0d74049186e785"
+    },
+    {
+      "name": "F baseline r1 cached",
+      "passed": true,
+      "detail": "header=1"
+    },
+    {
+      "name": "F pre-fault: sentinel frame 5 still unverified, published_round stays 1",
+      "passed": true,
+      "detail": "f5=rendering round=1 sentinel_r=2"
+    },
+    {
+      "name": "F all three bad frames marked artifact_failed in ONE assembly pass",
+      "passed": true,
+      "detail": "failed=[2, 3, 4] frames=[(1, 'verified'), (2, 'artifact_failed'), (3, 'artifact_failed'), (4, 'artifact_failed'), (5, 'verified')]"
+    },
+    {
+      "name": "F exactly one film_assembly_failed event (one assembly attempt)",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "F untouched verified frames keep status verified",
+      "passed": true,
+      "detail": "f1=verified f5=verified"
+    },
+    {
+      "name": "F reasons distinguish bad-png / missing-report / changed-report",
+      "passed": true,
+      "detail": "f2:[film-assembly] 帧文件摘要与验片报告不符: packaged PNG sha256 934dcac606 | f3:[film-assembly] 验片报告缺失: verify report missing: /tmp/rf-final | f4:[film-assembly] 验片报告内容已变化: verify report bytes changed since"
+    },
+    {
+      "name": "F failed rounds are 'current' in the API view",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "F job status failed, published_round unchanged (no new film)",
+      "passed": true,
+      "detail": "status=failed round=1"
+    },
+    {
+      "name": "F no film row created for the aborted round",
+      "passed": true,
+      "detail": "films=[1]"
+    },
+    {
+      "name": "F invalid package cleaned: only committed film-r1 artifacts remain",
+      "passed": true,
+      "detail": "['film-r1.manifest.json', 'film-r1.zip']"
+    },
+    {
+      "name": "F previously published film still downloadable byte-identically",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "F reading the mutated verified report -> 409",
+      "passed": true,
+      "detail": "status=409"
+    },
+    {
+      "name": "F reading the deleted report -> 404",
+      "passed": true,
+      "detail": "status=404"
+    },
+    {
+      "name": "F corrupted-PNG attempt still reports its verified PNG digest in API",
+      "passed": true,
+      "detail": "anchor=e5af6d939342cf96c3f30dd0e25bbcfdc2b9791f2388202be597eb3a4bbdf3cf"
+    },
+    {
+      "name": "G published again after reworking only problem frames",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "G non-fault frames were not reworked (rounds unchanged 1 and 2)",
+      "passed": true,
+      "detail": "{1: 1, 5: 2}"
+    },
+    {
+      "name": "G new film r2 packs repaired frames at r3 and untouched frames at r1/r2",
+      "passed": true,
+      "detail": "{\"1\": 1, \"2\": 3, \"3\": 3, \"4\": 3, \"5\": 2}"
+    },
+    {
+      "name": "G repaired assembly re-validated every PNG against its report",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "G old film r1 still available unchanged",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "H failed attempt's report is still readable (200, passed=false)",
+      "passed": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "H verified report mutated after verification -> 409",
+      "passed": true,
+      "detail": "status=409"
+    },
+    {
+      "name": "H restored verified report -> 200 with X-Report-Sha256",
+      "passed": true,
+      "detail": "status=200 header=8ac2cdb3c39126c0bde56273339c475092cb327fd959446036ad830a6f7c736a"
+    }
+  ]
+}

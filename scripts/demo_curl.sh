@@ -103,5 +103,46 @@ echo
 echo "== 8) shared verify slot / queue state =="
 curl -fsS "$BASE_URL/api/v1/system" | "$PY" -m json.tool
 
+
+echo
+echo "== 9) corrupt an already-verified frame PNG, rework another frame -> assembly must refuse =="
+if [ -z "${DATA_DIR:-}" ]; then
+  echo "DATA_DIR not set; skipping the on-disk fault injection step"
+  echo "  (run with DATA_DIR=<server data dir> to exercise assembly validation)"
+else
+jq_frame() { "$PY" - "$TMP_DIR/job3.json" "$1" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(next(f for f in d["frames"] if f["number"] == int(sys.argv[2]))["active_round"])
+PYEOF
+}
+R5="$(jq_frame 1)"
+PNG="$DATA_DIR/jobs/$JID/frames/frame-001/round-$R5/frame.png"
+printf '\x00' | dd of="$PNG" bs=1 seek=$(( $(stat -c%s "$PNG") - 1 )) conv=notrunc status=none
+echo "corrupted $PNG"
+curl -fsS -X POST "$BASE_URL/api/v1/jobs/$JID/frames/2/rework" \
+  -H 'Content-Type: application/json' \
+  -d '{"note":"trigger assembly with corrupted frame 1","injection":{"verify_delay":0.1}}' >/dev/null
+wait_json "/api/v1/jobs/$JID" \
+  'any(e["kind"]=="film_assembly_failed" for e in d["events"])' > "$TMP_DIR/job4.json"
+"$PY" - "$TMP_DIR/job4.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("published_round:", d["published_round"], "| job status:", d["status"])
+for f in d["frames"]:
+    a = f["active_attempt"]
+    mark = "  <-- artifact_failed" if f["status"] == "artifact_failed" else ""
+    print(f"  frame {f['number']:>3}: active_round={f['active_round']} status={f['status']} reason={(a.get('error') or '')[:80]}{mark}")
+PYEOF
+echo "current download must still be the last published film:"
+curl -fsS -D "$TMP_DIR/h4" -o "$TMP_DIR/film-after-corrupt.zip" \
+  "$BASE_URL/api/v1/jobs/$JID/film/download"
+grep -i '^x-film-round' "$TMP_DIR/h4"
+echo "films dir contents (no uncommitted package should appear):"
+ls "$DATA_DIR/jobs/$JID/films"
+echo "job ends 'failed' here on purpose; reworking only frame 1 restores publication"
+echo "  (full assertion set: scripts/integrity_selftest.py)"
+fi
+
 echo
 echo "Demo walkthrough completed for job $JID"

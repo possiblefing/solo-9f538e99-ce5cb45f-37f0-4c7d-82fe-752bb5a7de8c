@@ -9,9 +9,56 @@
 接口可查每帧进度与成片轮次；Docker Compose 启动、`/docs` 提交、样例进程可设
 延迟/失败；交付前自测关键流程并写明本说明。
 
+本轮追加需求：多帧返工时，已验 PNG 损坏或验片报告丢失，最后一帧验过仍会
+发布新成片——修复装配流程；ZIP 内每张 PNG 的 SHA-256 必须等于同作业、同帧
+当前轮通过报告里的 PNG 摘要；包内报告须与核验时读取的报告逐字节一致；即使
+装配中源文件变化也要核对**实际入包字节**；一次装配找全“文件缺失 / 报告无效 /
+摘要不符”的帧，把对应当前轮置失败并显示原因，保留其余已验结果；因此失败时
+清理无效包，已发布成片照常下载；只返工问题帧即可恢复发布；除元数据外工作
+内存只随最大单帧增长，临时盘最多新增一个待发布 ZIP 和一帧正文。见第 0 节。
+
 ---
 
 ## 一、实现内容
+
+### 0. 本轮修复：多帧返工后的装配完整性（核心变更）
+
+**缺陷复现**：发布守卫只检查 `attempt.status == 'verified'`，装配阶段
+`zf.write(frame_path)` 直接写磁盘文件、报告缺失时 `verify_passed` 静默
+取默认值 `True`。因此当多帧分次返工、最后一帧验过之前，早期已验帧的 PNG
+损坏或报告丢失，最后一次装配仍会用 `verified` 状态发布一个包含坏文件/
+缺报告的成片。
+
+**修复要点**（`app/storage.py`、`app/coordinator.py`、`app/db.py`、`app/main.py`）：
+
+1. **验片时锚定字节**：验片通过的那一刻读取报告原始字节，把
+   `report_sha256`、`report_bytes`、`frame_png_sha256` 写入 `attempts`
+   行（新增三列，启动时对旧数据卷自动 `ALTER TABLE` 迁移）。
+2. **单次装配全量校验**：`build_film()` 逐帧校验后再打包——
+   - 报告必须存在、可解析、`job_id/frame_number/round` 与
+     (本作业, 本帧, 当前轮) 一致、`passed=true`；
+   - 报告字节 SHA-256 必须等于验片时记录值（丢失/截断/改写均判无效）；
+   - **把即将写入 zip 的 PNG 字节读入后现算 SHA-256**，与报告记录
+     `frame_png_sha256` 比对，并核对字节数与 PNG 内嵌 job/frame/round
+     元数据。校验对象是实际入包的字节，因此装配中途源文件变化也能发现。
+3. **一遍找全并分别失败**：所有帧的上述问题在同一次装配中收集，逐帧回写：
+   对应**当前轮**尝试置 `artifact_failed` + `error` 原因 + `artifact_failed`
+   事件；其余已验帧保持 `verified`（API 中 `current:true`）。
+4. **失败清理、保旧片**：未通过时删除临时 zip 与未提交包文件，不插入
+   `films` 行、`published_round` 不动，上一版成片逐字节不变；写一条
+   `film_assembly_failed` 汇总事件。
+5. **定向恢复**：只对 `artifact_failed` 的帧发起返工即可重新装配；未返工
+   帧沿用原轮次（签名变化后重新走完整校验）。
+6. **报告端点自保护**：`GET /api/v1/attempts/{id}/report` 对已记录报告
+   摘要的尝试按 `report_sha256` 复核，报告被改写返回 409、缺失 404；
+   失败轮的报告仍可读取（用于查看失败原因）。
+7. **资源边界**：逐帧读入、读完释放，工作内存 ≈ 最大单帧 + 少量 JSON；
+   临时盘同时至多一个待发布 zip。`manifest.json` 在内存中拼装（元数据）。
+8. **崩溃残留对账**：启动时若 DB 有 `films` 行但 zip 不在磁盘，删除该行，
+   避免下载指针指向不存在文件。
+
+新增 `scripts/integrity_selftest.py`（28 项断言，直接改动 `DATA_DIR`
+下已验轮的帧/报告注入故障；含报告端点语义 H 场景），`scripts/demo_curl.sh` 增加第 9 步演示。
 
 ### 1. 技术栈与运行形态
 
@@ -102,6 +149,60 @@
 ---
 
 ## 二、实测结果（本沙箱真实执行）
+
+### 0. 本轮修复实测（完整性自测 28/28 + 既有回归 60/60）
+
+环境：宿主 Python 3.11.2 venv（fastapi/uvicorn/pydantic 与
+`requirements.txt` 一致），`uvicorn app.main:app` 真实启动，全新
+`DATA_DIR=/tmp/rf-final-int`。
+
+**H. 报告端点**（2 帧，帧 2 注入验片失败）：帧 2 失败轮报告可正常读取
+（200，`passed=false`）；把帧 1 已验通过的报告改写后读取返回 409，
+恢复原文后返回 200 且响应头 `X-Report-Sha256` 等于该轮记录值 —— 全 PASS。
+
+**E. 正常装配**（3 帧）：逐帧断言 zip 内 PNG 的 SHA-256 == 该帧当前轮
+通过报告 `frame_png_sha256`；包内 `reports/*.json` 与磁盘报告逐字节相等；
+attempt 行 `report_sha256`/`frame_png_sha256` 与磁盘一致 —— 全 PASS。
+
+**F. 一次装配同时找出三类问题**：5 帧作业先发布 r1；帧 5 用
+`render_delay=2.0` 作为“最后验过”的哨兵；帧 2/3/4 各自返工到 r2 并验过
+后，分别注入：帧 2 PNG 末尾字节翻转、帧 3 删除报告、帧 4 报告追加一个
+空格。哨兵帧验过时触发装配，结果：
+
+- 帧 2 `artifact_failed`：`[film-assembly] 帧文件摘要与验片报告不符:
+  packaged PNG sha256 … != verified report digest …`
+- 帧 3 `artifact_failed`：`[film-assembly] 验片报告缺失: verify report missing: …`
+- 帧 4 `artifact_failed`：`[film-assembly] 验片报告内容已变化: verify report
+  bytes changed since verification (sha256 … != recorded …)`
+- **同一次装配**（仅 1 条 `film_assembly_failed` 事件）标记 2/3/4；
+  帧 1/5 保持 `verified`；`published_round` 仍为 1、`films=[1]`、状态
+  `failed`；`films/` 目录只剩 `film-r1.{zip,manifest.json}`（无未提交包）；
+  当前下载 header `X-Film-Round: 1` 且字节与基线完全一致；帧 4 报告端点
+  返回 409、帧 3 返回 404。
+
+**G. 定向返工恢复**：只对帧 2/3/4 发起返工（→ r3），帧 1/5 不动。随后
+发布 film r2：manifest 为 `{1:r1, 2:r3, 3:r3, 4:r3, 5:r2}`，再次对每个
+入包 PNG 校验摘要等于包内报告；旧 r1 仍可下载且哈希不变 —— 全 PASS。
+
+**资源边界实测**（直接调用 `build_film`）：
+- 10 × 8 MB 帧：`tracemalloc` 峰值增量 **8.7 MB**（≈1 个帧，非 10 个）；
+- 6 × 4 MB 帧装配期间轮询 `films/`：并发临时 zip **最多 1 个**
+  （`film-r1.zip.tmp-<pid>`），结束时无 `.tmp` 残留。
+
+**旧数据卷兼容实测**：手工构造无新列的旧 schema `state.db`，启动后
+`PRAGMA table_info(attempts)` 出现 `report_sha256/report_bytes/frame_png_sha256`，
+提交 2 帧作业正常发布（迁移为纯增量，不影响已有行）。
+
+**既有回归**：`scripts/selftest.py` 在最终代码上 **TOTAL=60 PASSED=60
+FAILED=0**（`docs/selftest-report.json`、`docs/selftest-run.txt`）。
+
+**curl 演示**：`docs/demo-curl-transcript.txt` 含第 9 步——把已验帧 1 的
+PNG 改坏后返工另一帧触发装配，输出 `frame 1 … artifact_failed
+[film-assembly] 帧文件摘要与验片报告不符`、`published_round` 仍为 2、
+`films/` 无临时包；随后只返工帧 1 即发布 r3（帧 2/3 轮次不变），旧
+r1/r2 仍可下载。
+
+测试后无 `uvicorn`/`sample_*` 残留进程；`compileall` OK、`pyflakes` 干净。
 
 ### 1. 环境与方式
 
@@ -205,19 +306,34 @@ SELFTEST_REPORT=/workspace/data-cert/selftest-report.json \
   `/api/v1/system` 的 `verify_worker_alive=true`、槽位空闲、队列 0。
 - **负向用例**：未知作业 404、未知帧返工 404、非法 `frame_count=0` 422。
 
+> 本轮修复后，最终代码上的完整回归为 **TOTAL=60 PASSED=60 FAILED=0**
+> （`docs/selftest-report.json` / `docs/selftest-run.txt`），与第 0 节
+> 的完整性自测 28/28 一致；上面的 A/B/C/D 关键值来自同一脚本的实测
+> （紫机数值为当次运行的具体 PID/时间戳）。
+
 ### 5. curl 演示实测（README 命令逐条验证）
 
-`scripts/demo_curl.sh` 对 8020 端口服务运行，`DEMO_EXIT=0`，转录归档
-`docs/demo-curl-transcript.txt`。其中哈希直接证明保旧片语义：
+`scripts/demo_curl.sh` 对 8033 端口服务运行（`DATA_DIR=/tmp/rf-data-demo`，
+以便第 9 步直接改动磁盘文件），`DEMO_RC=0`，转录归档
+`docs/demo-curl-transcript.txt`（含第 9 步装配拒绝）。其中哈希直接证明
+保旧片语义：
 
 ```
 首次成片 r1 下载：x-film-round: 1
-  sha256 24316b24c2db48e002e81e5e6585715962bfb8bba404424fbe2da93f149cc4df
+  sha256 8c033c9b5e8a9be8593cdb9b0f5d6690d6a0e1ae33641b6eb8429a8af62de3d1
 帧2 注入验片失败返工后，当前下载：x-film-round: 1
-  sha256 24316b24c2db48e002e81e5e6585715962bfb8bba404424fbe2da93f149cc4df  ← 完全一致
+  sha256 8c033c9b5e8a9be8593cdb9b0f5d6690d6a0e1ae33641b6eb8429a8af62de3d1  ← 完全一致
 帧2 成功恢复返工后，当前下载：x-film-round: 2
-  sha256 1683270bc6597fb4fe3567d5f3742222d2f5fd227c5919545bbd575061b2e3bf  ← 已替换
+  sha256 ebe8c5f3c3a1a0543ab4f1bd4ceb261ca2e12e662d0d3b62b2a911fc1b0672e4  ← 已替换
   帧状态：frame1 r1 verified / frame2 active_round=3 verified / frame3 r1 verified
+第 9 步（改动已验帧 1 PNG 后返工帧 2 触发装配）：
+  published_round: 2 | job status: failed
+  frame 1 r1 status=artifact_failed  reason=[film-assembly] 帧文件摘要与验片报告不符
+  frame 2 r4 status=verified / frame 3 r1 status=verified
+  当前下载仍为 x-film-round: 2；films/ 只有 film-r1、film-r2 两轮的
+  zip+manifest，无未提交临时包
+  随后仅返工帧 1 → published_round=3、status=published，
+  films=[1,2,3]，帧 2/3 轮次未变，旧 r2 仍可下载
 ```
 
 ### 6. 进程与清理核对
@@ -261,13 +377,34 @@ SELFTEST_REPORT=/workspace/data-cert/selftest-report.json \
 6. **全局验片槽跨作业共享**：这是对“验片共用一个槽位”的直译；多作业
    并发时验片吞吐串行，渲染仍完全并行。若后续要求“每作业一个槽”或
    槽位可配置，可在队列项上加 scope 并引入多个槽 worker。
-7. **测试为端到端脚本而非 pytest 套件/CI**：`scripts/selftest.py`
-   自带时序轮询与 `/proc` 观测，本机连续多次运行稳定 60/60；在极度
-   过载的共享 CI 上个别基于 1s 延迟的时序断言可能需要放宽超时或用
-   更确定性的同步钩子（如槽位占用回调）替代睡眠窗口。
+7. **测试为端到端脚本而非 pytest 套件/CI**：`scripts/selftest.py`（60 项）
+   与 `scripts/integrity_selftest.py`（28 项）自带时序轮询与 `/proc`
+   观测，本机连续多次运行稳定；在极度过载的共享 CI 上个别基于 1s 延迟
+   的时序断言可能需要放宽超时或用更确定性的同步钩子替代睡眠窗口。
 8. **未做提交**：按环境约定“仅在用户要求时 commit”，所有改动目前在
    工作区；需要的话可按仓库规范创建提交（提交信息将附
    `Co-Authored-By: Claude Code <noreply@anthropic.com>`）。
+9. **装配校验的边界**：
+   - 报告字节约束来自“验片通过时写入 `report_sha256`”这一锚点。若某行
+     是本次升级**之前**产生、`report_sha256` 为空（旧数据卷），本次仍会
+     用报告内的 `frame_png_sha256` 校验入包 PNG，但无法检测“报告在验片
+     后被改写成另一个也通过了但内容不同”的情况；需该帧返工一次以建立
+     锚点。此场景在旧数据上需人工确认，未自动强制返工以免打断线上作业。
+   - 报告锚点、PNG 摘要与 manifest 内的 `attempt_id` 都是发布侧记录；
+     若有人同时改写 PNG 与报告使二者一致（并伪造 `passed`），当前不会
+     重新执行验片。彻底防御需在装配时再跑一次验片/签名校验，那是更大
+     的吞吐成本，未纳入本次范围。
+   - 装配在 per-job 锁内同步完成，单帧越大、帧数越多，锁持有越久；
+     当前样例帧 ~68KB，百帧为几十毫秒量级。超大帧（GB 级）建议改为
+     锁外预校验 + 锁内快速提交，或使用分片打包。
+   - `manifest.json` 在内存中一次性构造（仅元数据，大小随帧数线性增长，
+     不随帧字节增长）；若帧数极多（万级）可改为流式/分块写 manifest。
+   - **崩溃窗口**：zip 已 `os.replace` 落盘但 `films` 行/指针尚未提交时
+     进程崩溃，重试装配会先清理该未提交轮次的包文件再重建同一轮号，
+     不会重复发布；启动对账还会删除“DB 有行但 zip 不存在”的残留行。
+     若崩溃发生在同一轮号已有旧行时（理论上不会，轮号分配取
+     `max(published_round, films)+1`），重试会先删旧行再写新行，指针与
+     文件保持一致（已覆盖，但未构造真实崩溃注入测试）。
 
 ---
 
@@ -284,4 +421,21 @@ python3 -m venv /tmp/rfvenv
 /tmp/rfvenv/bin/pip install -r requirements.txt
 PYTHON=/tmp/rfvenv/bin/python ./scripts/run_selftest.sh 8000
 # 期望：TOTAL=60 PASSED=60 FAILED=0
+```
+
+装配完整性自测（需要一个服务与它所用的同一 `DATA_DIR`；脚本会直接改动
+已验轮的帧/报告来注入故障）：
+
+```bash
+# docker 场景：容器内跑，DATA_DIR=/data
+docker compose exec -T api \
+  env BASE_URL=http://127.0.0.1:8000 DATA_DIR=/data \
+  python /app/scripts/integrity_selftest.py
+# 期望：TOTAL=28 PASSED=28 FAILED=0
+
+# 本机场景
+DATA_DIR=/tmp/rf-verify /tmp/rfvenv/bin/python -m uvicorn app.main:app \
+  --host 127.0.0.1 --port 8050 &
+BASE_URL=http://127.0.0.1:8050 DATA_DIR=/tmp/rf-verify \
+  /tmp/rfvenv/bin/python -I scripts/integrity_selftest.py
 ```

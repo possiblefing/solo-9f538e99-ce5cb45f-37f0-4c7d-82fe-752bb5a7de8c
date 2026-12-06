@@ -3,7 +3,7 @@
     "status": "ok",
     "version": "1.0.0",
     "system": {
-        "time": "2026-12-06T03:20:24.225395+00:00",
+        "time": "2026-12-06T07:34:57.434327+00:00",
         "verify_slot": {
             "occupied": false,
             "attempt_id": null,
@@ -13,7 +13,7 @@
             "pid": null,
 
 == 2) submit a 3-frame job with small delays ==
-job id: job-c2e21cd9ac11
+job id: job-20dfbcce0a94
 
 == 3) wait for the first published film ==
 published_round: 1 | status: published
@@ -23,7 +23,7 @@ published_round: 1 | status: published
 
 == 4) download current film (round 1) and hash it ==
 x-film-round: 1
-24316b24c2db48e002e81e5e6585715962bfb8bba404424fbe2da93f149cc4df  /tmp/tmp.jQrzXU8oyK/film-r1.zip
+babea4c0dbfa712c98a005b0000f27ecaea65799894c8ecae838664897089bd6  /tmp/tmp.e0TtkaBeVK/film-r1.zip
 
 == 5) accept a single-frame rework of frame 2 with injected VERIFY failure ==
 published_round: 1 | job status: failed
@@ -32,11 +32,11 @@ published_round: 1 | job status: failed
 
 == 6) current download must still be the original round-1 film, byte-identical ==
 x-film-round: 1
-24316b24c2db48e002e81e5e6585715962bfb8bba404424fbe2da93f149cc4df  /tmp/tmp.jQrzXU8oyK/film-after-fail.zip
+babea4c0dbfa712c98a005b0000f27ecaea65799894c8ecae838664897089bd6  /tmp/tmp.e0TtkaBeVK/film-after-fail.zip
 
 == 7) rework frame 2 again with success -> film round 2 replaces it ==
 x-film-round: 2
-1683270bc6597fb4fe3567d5f3742222d2f5fd227c5919545bbd575061b2e3bf  /tmp/tmp.jQrzXU8oyK/film-r2.zip
+4e032bb6dc568b78edcf6a51bf506bb46d92f38d3638f4ce6099b0ca72c10fd3  /tmp/tmp.e0TtkaBeVK/film-r2.zip
 published_round: 2 | films: [1, 2]
   frame   1: active_round=1 status=verified
   frame   2: active_round=3 status=verified
@@ -44,7 +44,7 @@ published_round: 2 | films: [1, 2]
 
 == 8) shared verify slot / queue state ==
 {
-    "time": "2026-12-06T03:20:26.854308+00:00",
+    "time": "2026-12-06T07:35:00.004861+00:00",
     "verify_slot": {
         "occupied": false,
         "attempt_id": null,
@@ -53,7 +53,7 @@ published_round: 2 | films: [1, 2]
         "round": null,
         "pid": null,
         "started_at": null,
-        "finished_at": "2026-12-06T03:20:26.518571+00:00",
+        "finished_at": "2026-12-06T07:34:59.713979+00:00",
         "last_result": {
             "frame": 2,
             "round": 3,
@@ -66,4 +66,20 @@ published_round: 2 | films: [1, 2]
     "verify_worker_alive": true
 }
 
-Demo walkthrough completed for job job-c2e21cd9ac11
+== 9) corrupt an already-verified frame PNG, rework another frame -> assembly must refuse ==
+corrupted /tmp/rf-data-demo2/jobs/job-20dfbcce0a94/frames/frame-001/round-1/frame.png
+published_round: 2 | job status: failed
+  frame   1: active_round=1 status=artifact_failed reason=[film-assembly] 帧文件摘要与验片报告不符: packaged PNG sha256 0934e1be8818ac1532fbf4ba99bf5f  <-- artifact_failed
+  frame   2: active_round=4 status=verified reason=
+  frame   3: active_round=1 status=verified reason=
+current download must still be the last published film:
+x-film-round: 2
+films dir contents (no uncommitted package should appear):
+film-r1.manifest.json
+film-r1.zip
+film-r2.manifest.json
+film-r2.zip
+job ends 'failed' here on purpose; reworking only frame 1 restores publication
+  (full assertion set: scripts/integrity_selftest.py)
+
+Demo walkthrough completed for job job-20dfbcce0a94

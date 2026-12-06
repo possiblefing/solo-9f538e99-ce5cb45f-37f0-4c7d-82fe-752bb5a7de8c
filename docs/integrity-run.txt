@@ -1,0 +1,50 @@
+Integrity self-test against http://127.0.0.1:8054 (DATA_DIR=/tmp/rf-final3-int)
+
+==============================================================================
+E. 正常装配：入包 PNG 摘要 = 当前轮通过报告摘要；包内报告逐字节一致
+==============================================================================
+[PASS] E job published with all frames verified  :: status=published
+[PASS] E current download 200  :: status=200
+[PASS] E every packaged PNG sha256 == current-round passing report digest  :: f1:png=9bf806b6 report=9bf806b6 bytes_eq=True; f2:png=8bbcdaf6 report=8bbcdaf6 bytes_eq=True; f3:png=4822a619 report=4822a619 bytes_eq=True
+[PASS] E frame 1 attempt anchors report+png digest  :: report_sha=e5762cbc3a15d109166dfb2b6d61d987cdae9bbb5feee5887f85c46fc35b2f2d
+[PASS] E frame 2 attempt anchors report+png digest  :: report_sha=b2033ebf038600bd606d0ab068937f4f60dfbd6bfc6274b07fb1d419ded5898b
+[PASS] E frame 3 attempt anchors report+png digest  :: report_sha=a5f2dd1cd301796588c05a7504ddf5bab806c8eec9a76a8b7d0d74049186e785
+
+==============================================================================
+F. 一次装配同时找出：坏 PNG + 缺报告 + 报告被改写；其余已验结果保留
+==============================================================================
+[PASS] F baseline r1 cached  :: header=1
+[PASS] F pre-fault: sentinel frame 5 still unverified, published_round stays 1  :: f5=rendering round=1 sentinel_r=2
+[PASS] F all three bad frames marked artifact_failed in ONE assembly pass  :: failed=[2, 3, 4] frames=[(1, 'verified'), (2, 'artifact_failed'), (3, 'artifact_failed'), (4, 'artifact_failed'), (5, 'verified')]
+[PASS] F exactly one film_assembly_failed event (one assembly attempt)
+[PASS] F untouched verified frames keep status verified  :: f1=verified f5=verified
+[PASS] F reasons distinguish bad-png / missing-report / changed-report  :: f2:[film-assembly] 帧文件摘要与验片报告不符: packaged PNG sha256 934dcac606 | f3:[film-assembly] 验片报告缺失: verify report missing: /tmp/rf-final | f4:[film-assembly] 验片报告内容已变化: verify report bytes changed since
+[PASS] F failed rounds are 'current' in the API view
+[PASS] F job status failed, published_round unchanged (no new film)  :: status=failed round=1
+[PASS] F no film row created for the aborted round  :: films=[1]
+[PASS] F invalid package cleaned: only committed film-r1 artifacts remain  :: ['film-r1.manifest.json', 'film-r1.zip']
+[PASS] F previously published film still downloadable byte-identically
+[PASS] F reading the mutated verified report -> 409  :: status=409
+[PASS] F reading the deleted report -> 404  :: status=404
+[PASS] F corrupted-PNG attempt still reports its verified PNG digest in API  :: anchor=e5af6d939342cf96c3f30dd0e25bbcfdc2b9791f2388202be597eb3a4bbdf3cf
+
+==============================================================================
+G. 只返工问题帧即可恢复发布（其余已验结果保留）
+==============================================================================
+[PASS] G published again after reworking only problem frames
+[PASS] G non-fault frames were not reworked (rounds unchanged 1 and 2)  :: {1: 1, 5: 2}
+[PASS] G new film r2 packs repaired frames at r3 and untouched frames at r1/r2  :: {"1": 1, "2": 3, "3": 3, "4": 3, "5": 2}
+[PASS] G repaired assembly re-validated every PNG against its report
+[PASS] G old film r1 still available unchanged
+
+==============================================================================
+H. 报告端点：失败轮可读、已验轮被改写则 409
+==============================================================================
+[PASS] H failed attempt's report is still readable (200, passed=false)  :: status=200
+[PASS] H verified report mutated after verification -> 409  :: status=409
+[PASS] H restored verified report -> 200 with X-Report-Sha256  :: status=200 header=8ac2cdb3c39126c0bde56273339c475092cb327fd959446036ad830a6f7c736a
+
+==============================================================================
+SUMMARY
+==============================================================================
+TOTAL=28 PASSED=28 FAILED=0

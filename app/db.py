@@ -23,8 +23,17 @@ ST_VERIFYING = "verifying"
 ST_VERIFIED = "verified"
 ST_VERIFY_FAILED = "verify_failed"
 ST_INTERRUPTED = "interrupted"
+# The round was verified, but its artifacts no longer satisfy the publication
+# contract (frame PNG digest != the passing report's digest, report missing or
+# no longer byte-identical to the bytes that were verified, report invalid).
+ST_ARTIFACT_FAILED = "artifact_failed"
 
-TERMINAL_FAILED = {ST_RENDER_FAILED, ST_VERIFY_FAILED, ST_INTERRUPTED}
+TERMINAL_FAILED = {
+    ST_RENDER_FAILED,
+    ST_VERIFY_FAILED,
+    ST_INTERRUPTED,
+    ST_ARTIFACT_FAILED,
+}
 NON_TERMINAL = {ST_PENDING, ST_RENDERING, ST_VERIFY_QUEUED, ST_VERIFYING}
 VERIFIED = ST_VERIFIED
 
@@ -72,6 +81,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     verify_started_at   TEXT,
     verify_finished_at  TEXT,
     error               TEXT,
+    report_sha256       TEXT,
+    report_bytes        INTEGER,
+    frame_png_sha256    TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     UNIQUE(frame_id, round)
@@ -113,6 +125,19 @@ class Database:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        # Additive migration for data volumes created before artifact
+        # anchoring existed.  SQLite has no "ADD COLUMN IF NOT EXISTS".
+        existing_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(attempts)").fetchall()
+        }
+        for column, decl in (
+            ("report_sha256", "TEXT"),
+            ("report_bytes", "INTEGER"),
+            ("frame_png_sha256", "TEXT"),
+        ):
+            if column not in existing_cols:
+                self.conn.execute(f"ALTER TABLE attempts ADD COLUMN {column} {decl}")
         self.conn.commit()
 
     def close(self) -> None:
@@ -321,3 +346,12 @@ class Database:
         return self.query_all(
             "SELECT * FROM films WHERE job_id=? ORDER BY round ASC", (job_id,)
         )
+
+    def delete_film_round(self, job_id: str, round_: int) -> Optional[sqlite3.Row]:
+        """Remove a film row if present (used for crash-orphan reconciliation)."""
+        row = self.get_film_round(job_id, round_)
+        if row is not None:
+            self.execute(
+                "DELETE FROM films WHERE job_id=? AND round=?", (job_id, round_)
+            )
+        return row

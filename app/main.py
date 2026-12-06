@@ -7,12 +7,13 @@ Then open http://127.0.0.1:8000/docs to submit jobs.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import __version__, config
 from .coordinator import Coordinator
@@ -299,10 +300,30 @@ async def attempt_report(attempt_id: str, request: Request) -> FileResponse:
     path = resolve(config.DATA_DIR, att["report_relpath"])
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail="verify report not ready")
-    return FileResponse(
-        str(path),
+    report_bytes = path.read_bytes()
+    # Any attempt that reached the verify stage anchored the exact report
+    # bytes it read (passing *and* failing attempts).  If those bytes later
+    # changed, the artifact no longer represents what was verified, so refuse
+    # to serve it as if it did.  Attempts with no anchor (never verified) just
+    # serve whatever is on disk.
+    if att["report_sha256"] and hashlib.sha256(report_bytes).hexdigest() != att["report_sha256"]:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "verify report on disk no longer matches the bytes recorded when "
+                "verification finished; this attempt's report is not trustworthy"
+            ),
+        )
+    return Response(
+        content=report_bytes,
         media_type="application/json",
-        filename=f"verify-report-frame-{att['number']:03d}-r{att['round']}.json",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="verify-report-frame-{att["number"]:03d}'
+                f'-r{att["round"]}.json"'
+            ),
+            "X-Report-Sha256": att["report_sha256"] or "",
+        },
     )
 
 

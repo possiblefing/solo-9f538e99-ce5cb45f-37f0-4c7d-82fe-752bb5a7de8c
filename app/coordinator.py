@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from . import config
 from .db import (
+    ST_ARTIFACT_FAILED,
     ST_RENDER_FAILED,
     ST_RENDERING,
     ST_VERIFIED,
@@ -22,7 +23,15 @@ from .db import (
     Database,
 )
 from .models import InjectionConfig, JobCreate, ReworkRequest
-from .storage import attempt_relpaths, build_film, resolve, signature_for_active
+from .storage import (
+    attempt_relpaths,
+    build_film,
+    remove_film_artifacts,
+    report_identity_issue,
+    resolve,
+    sha256_bytes,
+    signature_for_active,
+)
 from .util import now_iso, short_tail
 
 logger = logging.getLogger("render-farm.coordinator")
@@ -450,19 +459,59 @@ class Coordinator:
         )
 
         report: Optional[dict[str, Any]] = None
+        report_sha: Optional[str] = None
+        report_size: Optional[int] = None
+        report_problem: Optional[str] = None
         if report_path.is_file():
             try:
-                report = json.loads(report_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                report = None
+                report_bytes = report_path.read_bytes()
+            except OSError as exc:
+                report_bytes = b""
+                report_problem = f"verify report unreadable: {exc}"
+            else:
+                # Anchor the exact bytes that were verified.  Assembly later
+                # refuses a report whose bytes differ from these (whether it
+                # was lost, truncated, replaced or regenerated).
+                report_sha = sha256_bytes(report_bytes)
+                report_size = len(report_bytes)
+                try:
+                    report = json.loads(report_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    report = None
+                    report_problem = f"verify report is not valid JSON: {exc}"
+        else:
+            report_problem = f"verify report missing at {report_path}"
+        if isinstance(report, dict):
+            identity_issue = report_identity_issue(
+                report, job_id=req.job_id, number=req.number, round_=req.round
+            )
+            if identity_issue:
+                report_problem = identity_issue
 
-        passed = rc == 0 and isinstance(report, dict) and report.get("passed") is True
+        passed = (
+            rc == 0
+            and report_problem is None
+            and isinstance(report, dict)
+            and report.get("passed") is True
+        )
+        report_png_sha = (
+            str(report.get("frame_png_sha256")).lower()
+            if isinstance(report, dict) and report.get("frame_png_sha256")
+            else None
+        )
         frame_row = self.db.get_frame(req.frame_id)
         current_round = frame_row["active_round"] if frame_row else req.round
         is_stale = current_round != req.round
 
         if passed:
-            self.db.update_attempt(req.attempt_id, status=ST_VERIFIED, error=None)
+            self.db.update_attempt(
+                req.attempt_id,
+                status=ST_VERIFIED,
+                error=None,
+                report_sha256=report_sha,
+                report_bytes=report_size,
+                frame_png_sha256=report_png_sha,
+            )
             self.db.add_event(
                 "verify_ok",
                 f"frame {req.number} round {req.round} verification passed "
@@ -481,7 +530,12 @@ class Coordinator:
             reason = None
             if isinstance(report, dict):
                 reason = report.get("reason")
-            detail = reason or short_tail(log_path) or (stderr or stdout).decode("utf-8", "replace")
+            detail = (
+                report_problem
+                or reason
+                or short_tail(log_path)
+                or (stderr or stdout).decode("utf-8", "replace")
+            )
             self.db.update_attempt(
                 req.attempt_id,
                 status=ST_VERIFY_FAILED,
@@ -504,6 +558,56 @@ class Coordinator:
         await self.maybe_publish(req.job_id)
 
     # -- publication ------------------------------------------------------
+    def _mark_artifact_failure(self, job_id: str, issue: dict[str, Any]) -> None:
+        """Fail the *current* round whose artifacts broke the contract."""
+        number = issue["number"]
+        round_ = issue["round"]
+        attempt_id = issue["attempt_id"]
+        frame = self.db.get_frame_by_number(job_id, number)
+        current = frame["active_round"] if frame else None
+        att = self.db.get_attempt(attempt_id)
+        if att is not None and current is not None and round_ == current:
+            stem = {
+                "report_missing": "验片报告缺失",
+                "report_unreadable": "验片报告不可读",
+                "report_changed": "验片报告内容已变化",
+                "report_invalid": "验片报告无效",
+                "report_not_passed": "验片报告未通过",
+                "frame_missing": "帧文件缺失",
+                "frame_unreadable": "帧文件不可读",
+                "frame_sha_mismatch": "帧文件摘要与验片报告不符",
+                "frame_sha_unverified": "帧文件摘要无法核验",
+                "frame_size_mismatch": "帧文件大小与验片报告不符",
+                "frame_identity_mismatch": "帧文件内嵌作业/帧号/轮次与当前轮不符",
+            }.get(issue["kind"], "装配校验失败")
+            reason = f"[film-assembly] {stem}: {issue['reason']}"
+            self.db.update_attempt(
+                attempt_id,
+                status=ST_ARTIFACT_FAILED,
+                error=reason[-1500:],
+            )
+            self.db.add_event(
+                "artifact_failed",
+                f"frame {number} round {round_} failed film assembly: {issue['reason']}",
+                job_id=job_id,
+                frame_id=att["frame_id"],
+                attempt_id=attempt_id,
+            )
+            logger.warning(
+                "artifact failure job=%s frame=%s round=%s: %s",
+                job_id, number, round_, issue["reason"],
+            )
+        else:
+            # The round was superseded while assembly ran; record the
+            # observation without touching the current round.
+            self.db.add_event(
+                "artifact_stale_issue",
+                f"frame {number} round {round_} artifacts no longer valid "
+                f"(round already superseded): {issue['reason']}",
+                job_id=job_id,
+                attempt_id=attempt_id,
+            )
+
     async def maybe_publish(self, job_id: str) -> None:
         """Publish a new film iff every frame's *active* round is verified.
 
@@ -511,6 +615,15 @@ class Coordinator:
         signature makes sure an already-published frame-round set is never
         assembled again, so a late verification of a superseded round can
         never trigger publication of the old film.
+
+        All frames are validated in a single pass.  A frame whose frame PNG
+        digest does not match the digest recorded by its *current round's
+        passing verify report*, whose report can no longer be read byte-for-
+        byte as it was verified, or whose report is missing/invalid, is marked
+        ``artifact_failed`` with the reason.  Nothing is published, the
+        temporary package is removed, and already-verified other frames keep
+        their verified result so reworking only the bad frames restores
+        publication.
         """
         async with self.job_lock(job_id):
             job = self.db.get_job(job_id)
@@ -530,6 +643,11 @@ class Coordinator:
             if job["published_signature"] == sig:
                 return  # current active set already published
 
+            # Validate *and* assemble in a single pass: every current-round
+            # frame is checked (report present, byte-identical to the bytes
+            # read when it verified, re-parseable, identity/passed; frame
+            # bytes hashed exactly as they are packed and compared with the
+            # report's PNG digest) and all failures are collected together.
             existing_rounds = [f["round"] for f in self.db.list_films(job_id)]
             new_round = max([job["published_round"], *existing_rounds], default=0) + 1
 
@@ -537,18 +655,14 @@ class Coordinator:
             for number, round_, att in active:
                 frame_path = resolve(self.data_dir, att["frame_relpath"])
                 report_path = resolve(self.data_dir, att["report_relpath"])
-                if frame_path is None or not frame_path.is_file():
-                    logger.error(
-                        "publish aborted job=%s frame=%s round=%s missing frame",
-                        job_id, number, round_,
-                    )
-                    return
                 entries.append(
                     {
                         "number": number,
                         "round": round_,
+                        "attempt_id": att["id"],
                         "frame_path": frame_path,
                         "report_path": report_path,
+                        "expected_report_sha256": att["report_sha256"],
                     }
                 )
 
@@ -562,6 +676,7 @@ class Coordinator:
                 )
             except Exception:  # noqa: BLE001
                 logger.exception("film assembly failed job=%s round=%s", job_id, new_round)
+                remove_film_artifacts(self.data_dir, job_id, new_round)
                 self.db.add_event(
                     "film_build_error",
                     f"failed to assemble film round {new_round}",
@@ -569,6 +684,28 @@ class Coordinator:
                 )
                 return
 
+            if not built["ok"]:
+                issues = built["issues"]
+                for issue in issues:
+                    self._mark_artifact_failure(job_id, issue)
+                remove_film_artifacts(self.data_dir, job_id, new_round)
+                self.db.add_event(
+                    "film_assembly_failed",
+                    f"film assembly aborted for job {job_id}: "
+                    + "; ".join(
+                        f"frame {i['number']} r{i['round']} [{','.join(i['kinds'])}]"
+                        for i in issues
+                    )
+                    + "; no new film published, previous film (if any) remains downloadable",
+                    job_id=job_id,
+                )
+                return
+            # The zip is closed and valid at this point.  Try to commit the DB
+            # record; if the row already exists (crash between rename and
+            # commit), replace the stale row so the pointer and record agree.
+            existing_film = self.db.get_film_round(job_id, new_round)
+            if existing_film is not None:
+                self.db.delete_film_round(job_id, new_round)
             source = {
                 "frames": [
                     {"number": n, "round": r, "attempt_id": a["id"]}
@@ -588,8 +725,9 @@ class Coordinator:
             self.db.set_job_published(job_id, new_round, sig)
             self.db.add_event(
                 "film_published",
-                f"current round set verified -> film round {new_round} published "
-                f"({built['size_bytes']} bytes, sha256 {built['sha256'][:16]}…); "
+                f"current round set verified ({len(active)} frames, per-frame PNG "
+                f"sha256 matched their passing reports) -> film round {new_round} "
+                f"published ({built['size_bytes']} bytes, sha256 {built['sha256'][:16]}…); "
                 f"download pointer updated atomically",
                 job_id=job_id,
             )

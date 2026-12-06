@@ -123,7 +123,15 @@ curl -X POST http://localhost:8000/api/v1/jobs/<job_id>/frames/2/rework \
 pending → rendering → render_failed（终态，可再返工）
                   ↘ 成功 → verify_queued → verifying → verified（终态成功）
                                           ↘ verify_failed（终态，可再返工）
+
+verified →（发布装配复核失败）→ artifact_failed（终态，可再返工）
 ```
+
+`artifact_failed` 表示该帧**已经验过**，但建片时发现其当前轮产物不再满足
+发布契约（帧 PNG 摘要 ≠ 通过报告摘要、报告缺失/被改写/无效），
+`error` 会写明具体原因；其余已验帧不受影响。只返工这些帧即可恢复发布。
+（旧的 `verified` 记录不删除——它是“曾经验过”的事实；是否可发布由装配
+时的逐字节复核决定。）
 
 作业级派生状态 `status`：`in_progress`（任一当前轮未终态）/
 `published`（所有帧当前轮均 `verified` 且已成片）/ `failed`（某当前轮失败；
@@ -167,9 +175,44 @@ data/
       film-r2.zip …
 ```
 
-成片 zip 内 `manifest.json` 记录每帧打包时的**尝试轮次**、PNG SHA-256、
-验片是否通过，因此可以直接看出成片是“哪一轮的哪些帧”组成的
-（混合轮次是合法且被显式记录的：例如第 1 帧已返工到 r2，其余帧仍为 r1）。
+成片 zip 内 `manifest.json` 记录每帧打包时的**尝试轮次**、尝试 ID、
+PNG 的 SHA-256、验片报告的 SHA-256/字节数，因此可以直接看出成片是
+“哪一轮的哪些帧”组成的（混合轮次是合法且被显式记录的：例如第 1 帧
+已返工到 r2，其余帧仍为 r1）。
+
+### 5.1 装配校验（多帧返工后的完整性契约）
+
+发布前的装配不是“把磁盘上有什么就打包什么”，而是一次**逐帧校验 +
+打包**：
+
+1. 每帧只取 `active_round`（当前轮）的帧 PNG 与 `verify-report.json`。
+2. 报告必须存在、可解析，且 `job_id / frame_number / round` 与
+   `(本作业, 本帧, 当前轮)` 一致、`passed=true`。
+3. 验片通过时会把**当时读到的报告字节**的 SHA-256 记入
+   `attempts.report_sha256`（同时记录 PNG 摘要
+   `frame_png_sha256`）。装配时包内报告必须与这份记录逐字节一致，
+   报告被删除、截断或改写都会被判无效。
+4. 装配把即将写入 zip 的 PNG 字节**读入后现算 SHA-256**，必须等于
+   该当前轮通过报告里的 `frame_png_sha256`；也就是说，即使装配开始后
+   源文件被替换，校验的是真正入包的字节，而不是事先缓存的哈希。
+5. 一次装配会遍历所有帧并把问题**全部收集**，然后：
+   - 把对应**当前轮**尝试标为 `artifact_failed`，`error` 写明原因
+     （如“帧文件摘要与验片报告不符 / 验片报告缺失 / 验片报告内容已变化”），
+     并写 `artifact_failed` 事件；
+   - 其余已验帧保持 `verified`（JSON 里各尝试仍带 `current:true`），
+     不产生新的成片、`published_round` 不变，上一版成片照常下载；
+   - 删除本次临时 zip 与未提交的包文件（`films/` 下只保留已发布轮次），
+     并写一条 `film_assembly_failed` 事件汇总所有问题帧。
+6. 之后**只对 `artifact_failed` 的帧发起返工**即可重新装配发布；未返工
+   的帧沿用原有已验证轮次。
+
+资源边界：装配逐帧读入（读完一帧即释放），工作内存约为**最大单帧
+大小**加少量 JSON 元数据；临时盘同时最多一个待发布 zip（另有源码里的
+manifest 临时文件，成功时 `os.replace` 落盘，失败时删除）。
+
+`GET /api/v1/attempts/{id}/report` 对已记录报告摘要的尝试会按记录核对
+字节：报告在验片后被改动会返回 **409**，缺失返回 404，避免把已不可发布
+的报告当成有效产物（失败轮的报告仍可读，用于查看失败原因）。
 
 ## 6. 不使用 Docker 的本地运行
 
@@ -184,6 +227,10 @@ PYTHON=/tmp/rfvenv/bin/python ./scripts/run_selftest.sh 8000
 # 或对已运行的服务跑自测 / curl 演示
 BASE_URL=http://127.0.0.1:8000 /tmp/rfvenv/bin/python scripts/selftest.py
 BASE_URL=http://127.0.0.1:8000 ./scripts/demo_curl.sh
+
+# 装配完整性自测（会直接改动 DATA_DIR 下已验轮的帧/报告文件来注入故障）
+BASE_URL=http://127.0.0.1:8000 DATA_DIR=/workspace/data-local \
+  /tmp/rfvenv/bin/python scripts/integrity_selftest.py
 ```
 
 环境变量：`DATA_DIR`（数据目录，默认仓库内 `data/`）、`HOST`、`PORT`、
@@ -196,7 +243,9 @@ app/            FastAPI 应用：main 路由 / coordinator 编排 / db 持久化
                 storage 成片打包 / models 校验 / serialization 视图
 workers/        样例子进程：frame_codec(纯标准库 PNG 读写校验)、
                 sample_render.py、sample_verify.py
-scripts/        selftest.py（60 项端到端断言）、run_selftest.sh、demo_curl.sh
+scripts/        selftest.py（60 项端到端断言）、integrity_selftest.py
+                （装配完整性：坏帧/缺报告/报告改写/定向恢复/报告端点 28 项断言）、
+                run_selftest.sh、demo_curl.sh
 examples/       手动运行 worker 留下的真实帧与验片报告样例
 docs/           机器可读自测报告与 curl 演示转录
 Dockerfile      python:3.12-slim + 锁定依赖
